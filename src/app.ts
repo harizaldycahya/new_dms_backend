@@ -14,6 +14,8 @@ import { sectionCustomerRouter } from './modules/customer/sectionCustomer.routes
 import { cmCutRouter } from './modules/cm-cut/cm-cut.routes.js'
 import { serpoSectionRouter } from './modules/serpo-section/serpoSection.routes.js'
 import { rootCauseRouter } from './modules/master-ticket/rootCause.routes.js'
+import { actionTakenRouter } from './modules/master-ticket/actionTaken.routes.js'
+import { ticketStepRouter } from './modules/master-ticket/ticketStep.routes.js'
 
 export const app = express()
 
@@ -35,6 +37,8 @@ app.use(soRouter)
 app.use(serpoSectionRouter)
 app.use(mapDataRouter)
 app.use(rootCauseRouter)
+app.use(actionTakenRouter)
+app.use(ticketStepRouter)
 
 app.get('/health', (_req, res) => res.json({ ok: true }))
 
