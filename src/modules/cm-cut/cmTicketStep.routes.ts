@@ -11,8 +11,10 @@ import { requireMenu } from '../../middleware/access.js'
 
    GET     /cm-cut/tickets/:ticketId/steps          -> daftar step (+ docs, remarks)
    POST    /cm-cut/tickets/:ticketId/steps          -> tambah step (+ docs), balikan 1 step lengkap
-   PUT     /cm-cut/tickets/:ticketId/steps/:stepId  -> edit step, docs diganti sesuai isi body
+   PUT     /cm-cut/tickets/:ticketId/steps/:stepId  -> edit step (docs diganti kalau dikirim, dibiarkan kalau tidak)
    DELETE  /cm-cut/tickets/:ticketId/steps/:stepId  -> hapus step (soft delete)
+   GET     /cm-cut/tickets/:ticketId/assets         -> asset di Section ticket
+   GET     /cm-cut/tickets/:ticketId/managed-by     -> 'trias' | 'non trias' (dari core pada CID terdampak)
    ===================================================================== */
 
 export const cmTicketStepRouter = Router()
@@ -22,6 +24,7 @@ const LOCKED = ['closed', 'pending_approval'] // sama dengan LOCKED di frontend
 
 cmTicketStepRouter.use('/cm-cut/tickets/:ticketId/steps', requireAuth)
 cmTicketStepRouter.use('/cm-cut/tickets/:ticketId/assets', requireAuth)
+cmTicketStepRouter.use('/cm-cut/tickets/:ticketId/managed-by', requireAuth)
 const canEdit = requireMenu(MENU, 'edit')
 
 cmTicketStepRouter.param('ticketId', (_req, res, next, value) => {
@@ -64,8 +67,9 @@ const docBody = z.object({
   remark: text(1000),
   file_name: text(255),
 })
+const docsArray = z.array(docBody).max(50, 'Too many documents')
 
-// field yang dipakai tambah dan edit
+// field yang dipakai tambah dan edit (docs ditentukan terpisah)
 const stepFields = z.object({
   step_item_id: z.number().int().positive('Ticket Step is required'),
   worker: text(150),
@@ -76,16 +80,17 @@ const stepFields = z.object({
   counting: z.enum(['Counting', 'Delay']).default('Counting'),
   description: text(1000),
   reason: text(1000),
-  docs: z.array(docBody).max(50, 'Too many documents').default([]),
 })
 
 const endAfterStart = (b: { start_time: string; end_time: string | null }) =>
   !b.end_time || new Date(b.end_time) >= new Date(b.start_time)
 const endAfterStartMsg = { message: 'End Time must not be before Start Time', path: ['end_time'] }
 
-const createBody = stepFields.extend({ approver: text(150) }).refine(endAfterStart, endAfterStartMsg)
-// edit tidak menyentuh approver (frontend memang tidak mengirimnya)
-const updateBody = stepFields.refine(endAfterStart, endAfterStartMsg)
+const createBody = stepFields
+  .extend({ approver: text(150), docs: docsArray.default([]) })
+  .refine(endAfterStart, endAfterStartMsg)
+// edit: docs tidak dikirim = dokumen yang ada tidak disentuh (core trias, dokumen dari aplikasi mobile)
+const updateBody = stepFields.extend({ docs: docsArray.optional() }).refine(endAfterStart, endAfterStartMsg)
 
 /* ---------- query ---------- */
 const SELECT_STEPS = `
@@ -115,6 +120,20 @@ const stepItemExists = async (id: number) => {
     [id],
   )
   return !!r.rowCount
+}
+
+const insertDocs = async (
+  client: { query: (sql: string, params: unknown[]) => Promise<unknown> },
+  stepId: number | string | string[],
+  docs: z.infer<typeof docsArray>,
+) => {
+  for (const d of docs) {
+    await client.query(
+      `INSERT INTO cm_ticket_step_doc (step_id, latitude, longitude, severity, submitted_at, remark, file_name)
+       VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+      [stepId, d.latitude, d.longitude, d.severity, d.submitted_at, d.remark, d.file_name],
+    )
+  }
 }
 
 /* ---------- LIST ---------- */
@@ -150,6 +169,34 @@ cmTicketStepRouter.get(
   }),
 )
 
+/* ---------- MANAGED BY ----------
+   CID ticket (cm_cut_customers.cids, text[]) = project_id + route_id + segment_id + section_id + core + customer_id
+   tanpa pemisah, sama dengan buildCid di frontend. CID disusun ulang dari tabel core lalu dicocokkan.
+   'trias' hanya kalau SEMUA core terdampak dikelola trias. Ticket campuran = 'non trias' supaya field
+   Asset / Picture Type / Dokumen tetap bisa diisi untuk core non trias. Tidak ada core cocok = 'non trias'.
+
+   SESUAIKAN: nama tabel core di bawah (`core`) kalau di databasemu beda (mis. `cores`). */
+cmTicketStepRouter.get(
+  '/cm-cut/tickets/:ticketId/managed-by',
+  wrap(async (req, res) => {
+    const t = await pool.query(`SELECT 1 FROM cm_cut WHERE pk = $1 AND deleted_at IS NULL`, [req.params.ticketId])
+    if (!t.rowCount) return res.status(404).json({ message: 'Ticket not found' })
+
+    const { rows } = await pool.query(
+      `SELECT count(*) FILTER (WHERE co.managed_by = 'trias')::int AS trias,
+              count(*) FILTER (WHERE co.managed_by <> 'trias')::int AS non_trias
+         FROM cm_cut_customers cc
+         CROSS JOIN LATERAL unnest(cc.cids) AS x(cid)
+         JOIN core co
+           ON concat(co.project_id, co.route_id, co.segment_id, co.section_id, co.core, co.customer_id) = x.cid
+        WHERE cc.ticket_pk = $1`,
+      [req.params.ticketId],
+    )
+    const { trias, non_trias } = rows[0]
+    res.json({ managed_by: trias > 0 && non_trias === 0 ? 'trias' : 'non trias' })
+  }),
+)
+
 /* ---------- CREATE ---------- */
 cmTicketStepRouter.post(
   '/cm-cut/tickets/:ticketId/steps',
@@ -180,13 +227,7 @@ cmTicketStepRouter.post(
         ],
       )
       const stepId: number = ins.rows[0].id
-      for (const d of b.data.docs) {
-        await client.query(
-          `INSERT INTO cm_ticket_step_doc (step_id, latitude, longitude, severity, submitted_at, remark, file_name)
-           VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-          [stepId, d.latitude, d.longitude, d.severity, d.submitted_at, d.remark, d.file_name],
-        )
-      }
+      await insertDocs(client, stepId, b.data.docs)
       await client.query('COMMIT')
 
       const { rows } = await pool.query(`${SELECT_STEPS} AND s.id = $1`, [stepId])
@@ -238,14 +279,10 @@ cmTicketStepRouter.put(
           req.params.stepId, req.params.ticketId,
         ],
       )
-      // dokumen diganti sesuai isi form (yang dihapus di form ikut terhapus)
-      await client.query(`DELETE FROM cm_ticket_step_doc WHERE step_id = $1`, [req.params.stepId])
-      for (const d of b.data.docs) {
-        await client.query(
-          `INSERT INTO cm_ticket_step_doc (step_id, latitude, longitude, severity, submitted_at, remark, file_name)
-           VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-          [req.params.stepId, d.latitude, d.longitude, d.severity, d.submitted_at, d.remark, d.file_name],
-        )
+      // docs dikirim = diganti sesuai isi form. docs tidak dikirim = dokumen yang ada tidak disentuh
+      if (b.data.docs) {
+        await client.query(`DELETE FROM cm_ticket_step_doc WHERE step_id = $1`, [req.params.stepId])
+        await insertDocs(client, req.params.stepId, b.data.docs)
       }
       await client.query('COMMIT')
 
@@ -280,6 +317,6 @@ cmTicketStepRouter.delete(
       req.params.stepId,
       req.params.ticketId,
     ])
-    res.json({ ok: true }) // body JSON supaya api() di frontend tidak error karena response kosong
+    res.json({ ok: true })
   }),
 )
