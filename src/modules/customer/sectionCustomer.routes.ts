@@ -41,7 +41,9 @@ const updateBody = z.object({
   customer_section_name: nameField,
 })
 
-const DUP = 'This Section is already mapped for this Customer'
+// One Customer may have several names for the same Section.
+// Only the exact same (customer, section, name) is rejected: uq_section_customer.
+const DUP = 'This name is already used for this Section and Customer'
 
 // pk columns are bigint; cast to text like customer.routes.ts does
 const RETURNING = `pk::text AS pk, customer_pk::text AS customer_pk,
@@ -58,7 +60,7 @@ sectionCustomerRouter.get(
        FROM section_customer sc
        JOIN customers c ON c.pk = sc.customer_pk AND c.deleted_at IS NULL
        JOIN sections s ON s.pk = sc.section_pk AND s.deleted_at IS NULL
-       ORDER BY sc.customer_pk, sc.section_pk`,
+       ORDER BY sc.customer_pk, sc.section_pk, sc.pk`,
     )
     res.json({ items: rows })
   }),
@@ -98,10 +100,14 @@ const bulkBody = z.object({
     .array(z.object({ section_pk: pkField('Section'), customer_section_name: nameField }))
     .min(1, 'Select at least one Section')
     .max(500, 'At most 500 Sections per request')
-    .refine((a) => new Set(a.map((i) => i.section_pk)).size === a.length, 'Duplicate Section in the request'),
+    // the same Section may appear again, as long as the name is different
+    .refine(
+      (a) => new Set(a.map((i) => `${i.section_pk}\u0000${i.customer_section_name}`)).size === a.length,
+      'Duplicate Section name in the request',
+    ),
 })
 
-const BULK_DUP = 'One or more Sections are already mapped for this Customer'
+const BULK_DUP = 'One or more names are already used for these Sections and this Customer'
 
 sectionCustomerRouter.post(
   '/customer/section-customers/bulk',
@@ -148,15 +154,21 @@ sectionCustomerRouter.patch(
     const b = updateBody.safeParse(req.body)
     if (!b.success) return res.status(400).json({ message: b.error.issues[0].message })
 
-    const { rows } = await pool.query(
-      `UPDATE section_customer
-       SET customer_section_name = $1, updated_at = now()
-       WHERE pk = $2
-       RETURNING ${RETURNING}`,
-      [b.data.customer_section_name, req.params.pk],
-    )
-    if (!rows[0]) return res.status(404).json({ message: 'Mapping not found' })
-    res.json(rows[0])
+    try {
+      const { rows } = await pool.query(
+        `UPDATE section_customer
+         SET customer_section_name = $1, updated_at = now()
+         WHERE pk = $2
+         RETURNING ${RETURNING}`,
+        [b.data.customer_section_name, req.params.pk],
+      )
+      if (!rows[0]) return res.status(404).json({ message: 'Mapping not found' })
+      res.json(rows[0])
+    } catch (e) {
+      // renaming to a name this Customer already uses for the same Section
+      if (pgCode(e) === '23505') return res.status(409).json({ message: DUP })
+      throw e
+    }
   }),
 )
 

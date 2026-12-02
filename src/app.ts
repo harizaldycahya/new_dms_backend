@@ -12,6 +12,7 @@ import { soRouter } from './modules/so/so.routes.js'
 import { customerRouter } from './modules/customer/customer.routes.js'
 import { sectionCustomerRouter } from './modules/customer/sectionCustomer.routes.js'
 import { cmCutRouter } from './modules/cm-cut/cm-cut.routes.js'
+import { cmTicketStepRouter } from './modules/cm-cut/cmTicketStep.routes.js'
 import { serpoSectionRouter } from './modules/serpo-section/serpoSection.routes.js'
 import { rootCauseRouter } from './modules/master-ticket/rootCause.routes.js'
 import { actionTakenRouter } from './modules/master-ticket/actionTaken.routes.js'
@@ -33,6 +34,7 @@ app.use(customerRouter)
 app.use(sectionCustomerRouter)
 app.use(portalRouter)
 app.use(cmCutRouter)
+app.use(cmTicketStepRouter)
 app.use(soRouter)
 app.use(serpoSectionRouter)
 app.use(mapDataRouter)
